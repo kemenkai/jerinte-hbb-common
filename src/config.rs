@@ -1500,6 +1500,10 @@ impl Config {
         .unwrap_or_default()
     }
 
+    pub fn tcp_race_count() -> usize {
+        parse_tcp_race_count(&Self::get_option(keys::OPTION_TCP_RACE_COUNT))
+    }
+
     pub fn get_bool_option(k: &str) -> bool {
         option2bool(k, &Self::get_option(k))
     }
@@ -1882,6 +1886,13 @@ impl Config {
         } else {
             path.with_extension("toml")
         }
+    }
+}
+
+fn parse_tcp_race_count(value: &str) -> usize {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "n" | "no" | "off" | "false" => 1,
+        v => v.parse::<usize>().unwrap_or(3).clamp(1, 8),
     }
 }
 
@@ -3123,6 +3134,7 @@ pub mod keys {
     pub const OPTION_DIRECT_SERVER: &str = "direct-server";
     pub const OPTION_ALLOW_WEBSOCKET: &str = "allow-websocket";
     pub const OPTION_WEBSOCKET_PORT: &str = "websocket-port";
+    pub const OPTION_TCP_RACE_COUNT: &str = "tcp-race-count";
     pub const OPTION_TRACKPAD_SPEED: &str = "trackpad-speed";
     pub const OPTION_REGISTER_DEVICE: &str = "register-device";
     pub const OPTION_RELAY_SERVER: &str = "relay-server";
@@ -3197,6 +3209,18 @@ impl Status {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tcp_race_count_defaults_and_clamps() {
+        assert_eq!(parse_tcp_race_count(""), 3);
+        assert_eq!(parse_tcp_race_count("invalid"), 3);
+        assert_eq!(parse_tcp_race_count("0"), 1);
+        assert_eq!(parse_tcp_race_count("N"), 1);
+        assert_eq!(parse_tcp_race_count(" off "), 1);
+        assert_eq!(parse_tcp_race_count("1"), 1);
+        assert_eq!(parse_tcp_race_count("4"), 4);
+        assert_eq!(parse_tcp_race_count("99"), 8);
+    }
 
     #[test]
     fn lan_peers_count_only_on_the_server_they_were_found_on() {

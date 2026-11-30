@@ -1,18 +1,20 @@
-use crate::{bail, bytes_codec::BytesCodec, ResultType, config::Socks5Server, proxy::Proxy};
+use crate::{bail, bytes_codec::BytesCodec, config::Socks5Server, proxy::Proxy, ResultType};
 use anyhow::Context as AnyhowCtx;
 use bytes::{BufMut, Bytes, BytesMut};
-use futures::{SinkExt, StreamExt};
+use futures::{stream::FuturesUnordered, SinkExt, StreamExt};
 use protobuf::Message;
 use sodiumoxide::crypto::{
     box_, generichash,
     secretbox::{self, Key, Nonce},
 };
 use std::{
+    collections::HashSet,
     io::{self, Error, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::{Deref, DerefMut},
     pin::Pin,
     task::{Context, Poll},
+    time::Instant,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -67,6 +69,7 @@ pub struct FramedStream(
     pub SocketAddr,
     pub Option<Encrypt>,
     pub u64,
+    pub Option<(usize, u64)>,
 );
 
 impl Deref for FramedStream {
@@ -97,7 +100,10 @@ impl DerefMut for DynTcpStream {
     }
 }
 
-pub(crate) fn new_socket(addr: std::net::SocketAddr, reuse: bool) -> Result<TcpSocket, std::io::Error> {
+pub(crate) fn new_socket(
+    addr: std::net::SocketAddr,
+    reuse: bool,
+) -> Result<TcpSocket, std::io::Error> {
     let socket = match addr {
         std::net::SocketAddr::V4(..) => TcpSocket::new_v4()?,
         std::net::SocketAddr::V6(..) => TcpSocket::new_v6()?,
@@ -115,31 +121,145 @@ pub(crate) fn new_socket(addr: std::net::SocketAddr, reuse: bool) -> Result<TcpS
     Ok(socket)
 }
 
+fn restricted_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || (octets[0] == 169 && octets[1] == 254)
+        || (octets[0] == 10)
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168)
+}
+
+fn restricted_race_destination(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => restricted_v4(ip),
+        IpAddr::V6(ip) => {
+            ip.to_ipv4().map_or(false, restricted_v4)
+                || ip == Ipv6Addr::LOCALHOST
+                || ip.is_unspecified()
+                || {
+                    let octets = ip.octets();
+                    (octets[0] & 0xfe == 0xfc) || (octets[0] == 0xfe && octets[1] & 0xc0 == 0x80)
+                }
+        }
+    }
+}
+
+pub fn effective_race_ways(
+    configured: usize,
+    local: Option<SocketAddr>,
+    remote: SocketAddr,
+) -> usize {
+    if local.is_some() || restricted_race_destination(remote.ip()) {
+        1
+    } else {
+        configured.clamp(1, 8)
+    }
+}
+
+pub async fn connect_race(
+    remote_addr: SocketAddr,
+    local_addr: Option<SocketAddr>,
+    ways: usize,
+    ms_timeout: u64,
+) -> ResultType<(tokio::net::TcpStream, (usize, u64))> {
+    let local = || {
+        local_addr
+            .unwrap_or_else(|| crate::config::Config::get_any_listen_addr(remote_addr.is_ipv4()))
+    };
+
+    if ways <= 1 {
+        let socket = new_socket(local(), true)?;
+        let started = Instant::now();
+        let stream = super::timeout(ms_timeout, socket.connect(remote_addr)).await??;
+        stream.set_nodelay(true).ok();
+        return Ok((stream, (1, started.elapsed().as_millis() as u64)));
+    }
+
+    let mut candidates = FuturesUnordered::new();
+    let mut local_ports = HashSet::new();
+    for _ in 0..ways {
+        let socket = match new_socket(local(), true) {
+            Ok(socket) => socket,
+            Err(_) => continue,
+        };
+        if !local_ports.insert(socket.local_addr()?.port()) {
+            continue;
+        }
+        candidates.push(async move {
+            let started = Instant::now();
+            socket
+                .connect(remote_addr)
+                .await
+                .map(|stream| (stream, started.elapsed().as_millis() as u64))
+        });
+    }
+
+    let used = local_ports.len();
+    if used == 0 {
+        bail!("Failed to create a TCP connection candidate");
+    }
+
+    let result = super::timeout(ms_timeout, async move {
+        let mut last_error = None;
+        while let Some(result) = candidates.next().await {
+            match result {
+                Ok((stream, elapsed)) => {
+                    stream.set_nodelay(true).ok();
+                    return Ok((stream, (used, elapsed)));
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(anyhow::anyhow!(
+            "all TCP connection candidates failed: {}",
+            last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "unknown error".to_owned())
+        ))
+    })
+    .await;
+    match result {
+        Ok(result) => result,
+        Err(_) => bail!("TCP connection race timed out"),
+    }
+}
+
 impl FramedStream {
     pub async fn new<T: ToSocketAddrs + std::fmt::Display>(
         remote_addr: T,
         local_addr: Option<SocketAddr>,
         ms_timeout: u64,
     ) -> ResultType<Self> {
+        Self::new_with_race_ways(remote_addr, local_addr, ms_timeout, None).await
+    }
+
+    pub(crate) async fn new_with_race_ways<T: ToSocketAddrs + std::fmt::Display>(
+        remote_addr: T,
+        local_addr: Option<SocketAddr>,
+        ms_timeout: u64,
+        ways_override: Option<usize>,
+    ) -> ResultType<Self> {
         for remote_addr in lookup_host(&remote_addr).await? {
-            let local = if let Some(addr) = local_addr {
-                addr
-            } else {
-                crate::config::Config::get_any_listen_addr(remote_addr.is_ipv4())
-            };
-            if let Ok(socket) = new_socket(local, true) {
-                if let Ok(Ok(stream)) =
-                    super::timeout(ms_timeout, socket.connect(remote_addr)).await
-                {
-                    stream.set_nodelay(true).ok();
-                    let addr = stream.local_addr()?;
-                    return Ok(Self(
-                        Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-                        addr,
-                        None,
-                        0,
-                    ));
-                }
+            let ways = ways_override.unwrap_or_else(|| {
+                effective_race_ways(
+                    crate::config::Config::tcp_race_count(),
+                    local_addr,
+                    remote_addr,
+                )
+            });
+            if let Ok((stream, stat)) =
+                connect_race(remote_addr, local_addr, ways, ms_timeout).await
+            {
+                let addr = stream.local_addr()?;
+                return Ok(Self(
+                    Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+                    addr,
+                    None,
+                    0,
+                    Some(stat),
+                ));
             }
         }
         bail!(format!("Failed to connect to {remote_addr}"));
@@ -172,7 +292,12 @@ impl FramedStream {
             addr,
             None,
             0,
+            None,
         )
+    }
+
+    pub fn tcp_race_stat(&self) -> Option<(usize, u64)> {
+        self.4
     }
 
     pub fn set_raw(&mut self) {
@@ -427,9 +552,107 @@ impl Encrypt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     const INITIATOR_PK: [u8; 32] = [1u8; 32];
     const RESPONDER_PK: [u8; 32] = [2u8; 32];
+
+    #[test]
+    fn effective_race_ways_gates_restricted_addresses_and_clamps() {
+        let remote = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert_eq!(effective_race_ways(4, None, remote("127.0.0.1:80")), 1);
+        assert_eq!(effective_race_ways(4, None, remote("10.0.0.1:80")), 1);
+        assert_eq!(effective_race_ways(4, None, remote("172.16.1.1:80")), 1);
+        assert_eq!(effective_race_ways(4, None, remote("172.31.255.255:80")), 1);
+        assert_eq!(effective_race_ways(4, None, remote("172.15.1.1:80")), 4);
+        assert_eq!(effective_race_ways(4, None, remote("172.32.1.1:80")), 4);
+        assert_eq!(effective_race_ways(4, None, remote("192.168.1.1:80")), 1);
+        assert_eq!(effective_race_ways(4, None, remote("169.254.1.1:80")), 1);
+        assert_eq!(effective_race_ways(4, None, remote("0.0.0.0:80")), 1);
+        assert_eq!(effective_race_ways(4, None, remote("[fc00::1]:80")), 1);
+        assert_eq!(effective_race_ways(4, None, remote("[fe80::1]:80")), 1);
+        assert_eq!(
+            effective_race_ways(4, None, remote("[::ffff:10.0.0.1]:80")),
+            1
+        );
+        assert_eq!(
+            effective_race_ways(4, None, remote("[::ffff:192.168.1.1]:80")),
+            1
+        );
+        assert_eq!(
+            effective_race_ways(4, None, remote("[::ffff:127.0.0.1]:80")),
+            1
+        );
+        assert_eq!(
+            effective_race_ways(4, None, remote("[::ffff:169.254.1.1]:80")),
+            1
+        );
+        assert_eq!(
+            effective_race_ways(4, None, remote("[::ffff:0.0.0.0]:80")),
+            1
+        );
+        assert_eq!(effective_race_ways(4, None, remote("[::]:80")), 1);
+        assert_eq!(effective_race_ways(4, None, remote("[2001:db8::1]:80")), 4);
+        assert_eq!(effective_race_ways(20, None, remote("192.0.2.1:80")), 8);
+        assert_eq!(effective_race_ways(0, None, remote("192.0.2.1:80")), 1);
+        assert_eq!(
+            effective_race_ways(5, Some(remote("0.0.0.0:0")), remote("192.0.2.1:80")),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_race_keeps_one_winner_and_closes_unwritten_losers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let (winner, stat) = connect_race(remote, None, 3, 2_000).await.unwrap();
+        let winner_port = winner.local_addr().unwrap().port();
+        let mut peers = Vec::new();
+        for _ in 0..stat.0 {
+            peers.push(listener.accept().await.unwrap());
+        }
+        assert!(stat.0 >= 2);
+        assert!(stat.1 <= 2_000);
+        assert_eq!(
+            peers
+                .iter()
+                .filter(|(_, addr)| addr.port() == winner_port)
+                .count(),
+            1
+        );
+        let mut closed_losers = 0;
+        for (mut stream, addr) in peers {
+            let mut byte = [0u8; 1];
+            let read = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                stream.read(&mut byte),
+            )
+            .await;
+            if addr.port() == winner_port {
+                assert!(read.is_err());
+            } else {
+                assert_eq!(read.unwrap().unwrap(), 0);
+                closed_losers += 1;
+            }
+        }
+        assert_eq!(closed_losers, stat.0 - 1);
+        drop(winner);
+    }
+
+    #[tokio::test]
+    async fn tcp_race_single_way_and_refused_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let (_stream, stat) = connect_race(remote, None, 1, 2_000).await.unwrap();
+        assert_eq!(stat.0, 1);
+        drop(accept_task.await.unwrap());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused = listener.local_addr().unwrap();
+        drop(listener);
+        assert!(connect_race(unused, None, 3, 2_000).await.is_err());
+    }
 
     fn transcript(advertised: u32) -> KxTranscript<'static> {
         KxTranscript {

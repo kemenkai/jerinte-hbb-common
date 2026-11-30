@@ -412,6 +412,7 @@ impl Proxy {
                     addr,
                     None,
                     0,
+                    None,
                 ))
             }
             ProxyScheme::Https { .. } => {
@@ -452,6 +453,7 @@ impl Proxy {
                     addr,
                     None,
                     0,
+                    None,
                 ))
             }
             ProxyScheme::Socks5 { .. } => {
@@ -479,6 +481,7 @@ impl Proxy {
                     addr,
                     None,
                     0,
+                    None,
                 ))
             }
         };

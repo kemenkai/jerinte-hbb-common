@@ -131,6 +131,27 @@ pub async fn connect_tcp<
     target: T,
     ms_timeout: u64,
 ) -> ResultType<crate::Stream> {
+    connect_tcp_with_race_ways(target, ms_timeout, None).await
+}
+
+pub async fn connect_tcp_single<
+    't,
+    T: IntoTargetAddr<'t> + ToSocketAddrs + IsResolvedSocketAddr + std::fmt::Display,
+>(
+    target: T,
+    ms_timeout: u64,
+) -> ResultType<crate::Stream> {
+    connect_tcp_with_race_ways(target, ms_timeout, Some(1)).await
+}
+
+async fn connect_tcp_with_race_ways<
+    't,
+    T: IntoTargetAddr<'t> + ToSocketAddrs + IsResolvedSocketAddr + std::fmt::Display,
+>(
+    target: T,
+    ms_timeout: u64,
+    race_ways: Option<usize>,
+) -> ResultType<crate::Stream> {
     #[cfg(feature = "webrtc")]
     if is_webrtc_endpoint(&target.to_string()) {
         return Ok(Stream::WebRTC(
@@ -140,10 +161,11 @@ pub async fn connect_tcp<
     let target_str = check_ws(&target.to_string());
     if is_ws_endpoint(&target_str) {
         return Ok(Stream::WebSocket(
-            websocket::WsFramedStream::new(target_str, None, ms_timeout).await?,
+            websocket::WsFramedStream::new_with_race_ways(target_str, None, ms_timeout, race_ways)
+                .await?,
         ));
     }
-    connect_tcp_local(target, None, ms_timeout).await
+    connect_tcp_local_with_race_ways(target, None, ms_timeout, race_ways).await
 }
 
 // This function connects directly to the target without checking for websocket endpoints.
@@ -154,6 +176,18 @@ pub async fn connect_tcp_local<
     target: T,
     local: Option<SocketAddr>,
     ms_timeout: u64,
+) -> ResultType<Stream> {
+    connect_tcp_local_with_race_ways(target, local, ms_timeout, None).await
+}
+
+async fn connect_tcp_local_with_race_ways<
+    't,
+    T: IntoTargetAddr<'t> + ToSocketAddrs + IsResolvedSocketAddr + std::fmt::Display,
+>(
+    target: T,
+    local: Option<SocketAddr>,
+    ms_timeout: u64,
+    race_ways: Option<usize>,
 ) -> ResultType<Stream> {
     if let Some(conf) = Config::get_socks() {
         return Ok(Stream::Tcp(
@@ -166,14 +200,20 @@ pub async fn connect_tcp_local<
             if local_addr.is_ipv6() && target_addr.is_ipv4() {
                 let resolved_target = query_nip_io(target_addr).await?;
                 return Ok(Stream::Tcp(
-                    FramedStream::new(resolved_target, Some(local_addr), ms_timeout).await?,
+                    FramedStream::new_with_race_ways(
+                        resolved_target,
+                        Some(local_addr),
+                        ms_timeout,
+                        race_ways,
+                    )
+                    .await?,
                 ));
             }
         }
     }
 
     Ok(Stream::Tcp(
-        FramedStream::new(target, local, ms_timeout).await?,
+        FramedStream::new_with_race_ways(target, local, ms_timeout, race_ways).await?,
     ))
 }
 

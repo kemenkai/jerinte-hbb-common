@@ -1,6 +1,6 @@
-use crate::{bail, tcp, websocket, ResultType};
 #[cfg(feature = "webrtc")]
 use crate::webrtc;
+use crate::{bail, tcp, websocket, ResultType};
 use sodiumoxide::crypto::secretbox::Key;
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
@@ -305,6 +305,16 @@ impl Stream {
             Self::WebRTC(s) => s.local_addr(),
             Self::WebSocket(ws) => ws.local_addr(),
             Self::Tcp(tcp) => tcp.local_addr(),
+        }
+    }
+
+    #[inline]
+    pub fn tcp_race_stat(&self) -> Option<(usize, u64)> {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Stream::WebRTC(_) => None,
+            Stream::WebSocket(ws) => ws.tcp_race_stat(),
+            Stream::Tcp(tcp) => tcp.tcp_race_stat(),
         }
     }
 

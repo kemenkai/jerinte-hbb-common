@@ -26,13 +26,13 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
+    net::{lookup_host, TcpStream},
     time::timeout,
 };
 use tokio_native_tls::native_tls::TlsConnector;
 use tokio_tungstenite::{
-    client_async_tls_with_config, connect_async_tls_with_config,
-    tungstenite::protocol::Message as WsMessage, Connector, MaybeTlsStream, WebSocketStream,
+    client_async_tls_with_config, tungstenite::protocol::Message as WsMessage, Connector,
+    MaybeTlsStream, WebSocketStream,
 };
 use tungstenite::client::IntoClientRequest;
 
@@ -57,6 +57,12 @@ fn host_port(uri: &tungstenite::http::Uri) -> io::Result<(String, u16)> {
     Ok((host.to_owned(), port))
 }
 
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// `dns-fallback`, if it covers `host` and may be used for `url`: only over TLS with the
 /// certificate checked, so that the address it gives has to prove it serves the name.
 fn dns_fallback(url: &str, host: &str, danger_accept_invalid_cert: bool) -> Option<Fallback> {
@@ -65,6 +71,28 @@ fn dns_fallback(url: &str, host: &str, danger_accept_invalid_cert: bool) -> Opti
     }
     let fallback = Fallback::from_config();
     fallback.covers(host).then_some(fallback)
+}
+
+async fn connect_raced_addrs(
+    addrs: Vec<SocketAddr>,
+    local_addr: Option<SocketAddr>,
+    race_ways: Option<usize>,
+    ms_timeout: u64,
+) -> io::Result<(TcpStream, (usize, u64))> {
+    let mut last_error = io::Error::new(io::ErrorKind::NotFound, "no WebSocket address");
+    for remote_addr in addrs {
+        let ways = match race_ways {
+            Some(ways) => ways,
+            None => {
+                crate::tcp::effective_race_ways(Config::tcp_race_count(), local_addr, remote_addr)
+            }
+        };
+        match crate::tcp::connect_race(remote_addr, local_addr, ways, ms_timeout).await {
+            Ok(result) => return Ok(result),
+            Err(error) => last_error = io::Error::new(io::ErrorKind::Other, error.to_string()),
+        }
+    }
+    Err(last_error)
 }
 
 // macOS/iOS Native TLS may wait for a response without flushing the proxy tunnel's write buffer.
@@ -113,6 +141,7 @@ pub struct WsFramedStream {
     addr: SocketAddr,
     encrypt: Option<Encrypt>,
     send_timeout: u64,
+    tcp_race_stat: Option<(usize, u64)>,
 }
 
 impl WsFramedStream {
@@ -150,7 +179,8 @@ impl WsFramedStream {
         local_addr: Option<SocketAddr>,
         proxy_conf: Option<&Socks5Server>,
         ms_timeout: u64,
-    ) -> ResultType<(WsStream, SocketAddr)> {
+        race_ways: Option<usize>,
+    ) -> ResultType<(WsStream, SocketAddr, Option<(usize, u64)>)> {
         let tls_type = get_cached_tls_type(url);
         let is_tls_type_cached = tls_type.is_some();
         let tls_type = tls_type.unwrap_or(TlsType::Rustls);
@@ -164,6 +194,7 @@ impl WsFramedStream {
             is_tls_type_cached,
             danger_accept_invalid_cert,
             danger_accept_invalid_cert,
+            race_ways,
         )
         .await
     }
@@ -178,7 +209,8 @@ impl WsFramedStream {
         is_tls_type_cached: bool,
         danger_accept_invalid_cert: Option<bool>,
         original_danger_accept_invalid_certs: Option<bool>,
-    ) -> ResultType<(WsStream, SocketAddr)> {
+        race_ways: Option<usize>,
+    ) -> ResultType<(WsStream, SocketAddr, Option<(usize, u64)>)> {
         let ws_config = None;
         let request = url
             .into_client_request()
@@ -209,44 +241,62 @@ impl WsFramedStream {
                 Ok::<_, anyhow::Error>(
                     client_async_tls_with_config(request, stream, ws_config, connector)
                         .await
-                        .map(|(stream, _)| (stream, addr)),
+                        .map(|(stream, _)| (Either::Right(stream), addr, None)),
                 )
             })
             .await??
-            .map(Either::Right)
+            .map(|(stream, addr, stat)| (stream, addr, stat))
         } else if let Some(fallback) =
             dns_fallback(url, &host, danger_accept_invalid_cert.unwrap_or(false))
         {
             // The system may not resolve this name: dial what `dns-fallback` makes of it. The
             // handshake still goes by the name in the URL.
             timeout(Duration::from_millis(ms_timeout), async {
-                let stream = fallback.connect(&host, port).await?;
+                let addrs = fallback.lookup(&host, port).await?;
+                let (stream, stat) =
+                    connect_raced_addrs(addrs, local_addr, race_ways, ms_timeout).await?;
+                let addr = stream.local_addr()?;
                 Ok::<_, anyhow::Error>(
-                    client_async_tls_with_config(request, stream, ws_config, connector).await,
+                    client_async_tls_with_config(request, stream, ws_config, connector)
+                        .await
+                        .map(|(stream, _)| (stream, addr, stat)),
                 )
             })
             .await??
-            .map(|(stream, _)| Either::Left(stream))
+            .map(|(stream, addr, stat)| (Either::Left(stream), addr, Some(stat)))
         } else {
-            let disable_nagle = false;
-            timeout(
-                Duration::from_millis(ms_timeout),
-                connect_async_tls_with_config(request, ws_config, disable_nagle, connector),
-            )
-            .await?
-            .map(|(stream, _)| Either::Left(stream))
+            timeout(Duration::from_millis(ms_timeout), async {
+                let result = match lookup_host((strip_ipv6_brackets(&host), port)).await {
+                    Ok(addrs) => {
+                        let raced =
+                            connect_raced_addrs(addrs.collect(), local_addr, race_ways, ms_timeout)
+                                .await;
+                        // The raced stream has Nagle off, as every TCP stream here has: small
+                        // input events go out at once instead of waiting for an ACK.
+                        match raced {
+                            Ok((stream, stat)) => match stream.local_addr() {
+                                Ok(addr) => client_async_tls_with_config(
+                                    request, stream, ws_config, connector,
+                                )
+                                .await
+                                .map(|(stream, _)| (Either::Left(stream), addr, Some(stat))),
+                                Err(error) => Err(tungstenite::Error::Io(error)),
+                            },
+                            Err(error) => Err(tungstenite::Error::Io(error)),
+                        }
+                    }
+                    Err(error) => Err(tungstenite::Error::Io(error)),
+                };
+                Ok::<_, anyhow::Error>(result)
+            })
+            .await??
         };
         match result {
-            Ok(stream) => {
+            Ok((stream, addr, stat)) => {
                 upsert_tls_cache(url, tls_type, danger_accept_invalid_cert.unwrap_or(false));
                 match stream {
-                    Either::Left(stream) => {
-                        // MaybeTlsStream::get_ref() handles Plain, NativeTls and Rustls,
-                        // returning the underlying TcpStream for local_addr().
-                        let addr = stream.get_ref().get_ref().local_addr()?;
-                        Ok((Either::Left(stream), addr))
-                    }
-                    Either::Right((stream, addr)) => Ok((Either::Right(stream), addr)),
+                    Either::Left(stream) => Ok((Either::Left(stream), addr, stat)),
+                    Either::Right(stream) => Ok((Either::Right(stream), addr, stat)),
                 }
             }
             Err(e) => match (tls_type, is_tls_type_cached, danger_accept_invalid_cert) {
@@ -265,6 +315,7 @@ impl WsFramedStream {
                         is_tls_type_cached,
                         Some(true),
                         original_danger_accept_invalid_certs,
+                        race_ways,
                     )
                     .await
                 }
@@ -283,6 +334,7 @@ impl WsFramedStream {
                         is_tls_type_cached,
                         original_danger_accept_invalid_certs,
                         original_danger_accept_invalid_certs,
+                        race_ways,
                     )
                     .await
                 }
@@ -301,6 +353,7 @@ impl WsFramedStream {
                         is_tls_type_cached,
                         Some(true),
                         original_danger_accept_invalid_certs,
+                        race_ways,
                     )
                     .await
                 }
@@ -330,15 +383,31 @@ impl WsFramedStream {
         local_addr: Option<SocketAddr>,
         ms_timeout: u64,
     ) -> ResultType<Self> {
+        Self::new_with_race_ways(url, local_addr, ms_timeout, None).await
+    }
+
+    pub(crate) async fn new_with_race_ways<T: AsRef<str>>(
+        url: T,
+        local_addr: Option<SocketAddr>,
+        ms_timeout: u64,
+        race_ways: Option<usize>,
+    ) -> ResultType<Self> {
         let proxy_conf = Config::get_socks();
-        let (stream, addr) =
-            Self::connect(url.as_ref(), local_addr, proxy_conf.as_ref(), ms_timeout).await?;
+        let (stream, addr, tcp_race_stat) = Self::connect(
+            url.as_ref(),
+            local_addr,
+            proxy_conf.as_ref(),
+            ms_timeout,
+            race_ways,
+        )
+        .await?;
 
         let ws = Self {
             stream,
             addr,
             encrypt: None,
             send_timeout: ms_timeout,
+            tcp_race_stat,
         };
 
         Ok(ws)
@@ -368,6 +437,11 @@ impl WsFramedStream {
     #[inline]
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    #[inline]
+    pub fn tcp_race_stat(&self) -> Option<(usize, u64)> {
+        self.tcp_race_stat
     }
 
     #[inline]
@@ -609,6 +683,7 @@ mod tests {
     use super::*;
     use crate::config::{keys, Config};
     use tokio::{io::AsyncWriteExt, net::TcpListener};
+    use tokio_tungstenite::accept_async;
     use tungstenite::protocol::Role;
 
     async fn ws_from_tcp(stream: TcpStream, addr: SocketAddr) -> WsFramedStream {
@@ -621,7 +696,62 @@ mod tests {
             addr,
             encrypt: None,
             send_timeout: 0,
+            tcp_race_stat: None,
         }
+    }
+
+    #[test]
+    fn ipv6_literal_host_brackets_are_removed_for_lookup() {
+        assert_eq!(strip_ipv6_brackets("[::1]"), "::1");
+        assert_eq!(strip_ipv6_brackets("::1"), "::1");
+        assert_eq!(strip_ipv6_brackets("example.test"), "example.test");
+    }
+
+    #[tokio::test]
+    async fn ws_racing_sends_handshake_only_on_winner() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            for _ in 0..3 {
+                accepted.push(listener.accept().await.unwrap());
+            }
+
+            let mut winner = None;
+            let mut loser_count = 0;
+            for (stream, _) in accepted {
+                let mut first = [0u8; 1];
+                let read = tokio::time::timeout(Duration::from_secs(2), stream.peek(&mut first))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if read == 0 {
+                    loser_count += 1;
+                } else {
+                    winner = Some(stream);
+                }
+            }
+
+            let mut ws = accept_async(winner.unwrap()).await.unwrap();
+            let message = ws.next().await.unwrap().unwrap();
+            assert_eq!(message.into_data(), b"ping"[..]);
+            ws.send(WsMessage::Binary(Bytes::from_static(b"pong")))
+                .await
+                .unwrap();
+            loser_count
+        });
+
+        let mut client =
+            WsFramedStream::new_with_race_ways(format!("ws://{addr}"), None, 2_000, Some(3))
+                .await
+                .unwrap();
+        assert_eq!(client.tcp_race_stat().unwrap().0, 3);
+        client
+            .send_bytes(Bytes::from_static(b"ping"))
+            .await
+            .unwrap();
+        assert_eq!(client.next().await.unwrap().unwrap().as_ref(), b"pong");
+        assert_eq!(server.await.unwrap(), 2);
     }
 
     #[tokio::test(flavor = "current_thread")]

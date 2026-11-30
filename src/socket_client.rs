@@ -180,6 +180,19 @@ pub async fn connect_tcp_local<
     connect_tcp_local_with_race_ways(target, local, ms_timeout, None).await
 }
 
+/// `connect_tcp_local` without racing: for probes that must dial plain TCP (no WebSocket
+/// conversion) and must not open extra connections.
+pub async fn connect_tcp_local_single<
+    't,
+    T: IntoTargetAddr<'t> + ToSocketAddrs + IsResolvedSocketAddr + std::fmt::Display,
+>(
+    target: T,
+    local: Option<SocketAddr>,
+    ms_timeout: u64,
+) -> ResultType<Stream> {
+    connect_tcp_local_with_race_ways(target, local, ms_timeout, Some(1)).await
+}
+
 async fn connect_tcp_local_with_race_ways<
     't,
     T: IntoTargetAddr<'t> + ToSocketAddrs + IsResolvedSocketAddr + std::fmt::Display,

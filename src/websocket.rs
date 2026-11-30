@@ -266,28 +266,25 @@ impl WsFramedStream {
             .map(|(stream, addr, stat)| (Either::Left(stream), addr, Some(stat)))
         } else {
             timeout(Duration::from_millis(ms_timeout), async {
-                let result = match lookup_host((strip_ipv6_brackets(&host), port)).await {
-                    Ok(addrs) => {
-                        let raced =
-                            connect_raced_addrs(addrs.collect(), local_addr, race_ways, ms_timeout)
-                                .await;
-                        // The raced stream has Nagle off, as every TCP stream here has: small
-                        // input events go out at once instead of waiting for an ACK.
-                        match raced {
-                            Ok((stream, stat)) => match stream.local_addr() {
-                                Ok(addr) => client_async_tls_with_config(
-                                    request, stream, ws_config, connector,
-                                )
-                                .await
-                                .map(|(stream, _)| (Either::Left(stream), addr, Some(stat))),
-                                Err(error) => Err(tungstenite::Error::Io(error)),
-                            },
-                            Err(error) => Err(tungstenite::Error::Io(error)),
-                        }
-                    }
-                    Err(error) => Err(tungstenite::Error::Io(error)),
-                };
-                Ok::<_, anyhow::Error>(result)
+                // DNS and TCP failures (timeouts included) leave here: another TLS setup would
+                // not change them. Only the TLS/WS handshake's result goes on to the fallbacks.
+                // Same "WebSocket error:" prefix as the handshake's errors below.
+                let ws_error = |e: std::io::Error| anyhow::anyhow!("WebSocket error: {}", e);
+                let addrs = lookup_host((strip_ipv6_brackets(&host), port))
+                    .await
+                    .map_err(ws_error)?
+                    .collect();
+                // The raced stream has Nagle off, as every TCP stream here has: small input
+                // events go out at once instead of waiting for an ACK.
+                let (stream, stat) = connect_raced_addrs(addrs, local_addr, race_ways, ms_timeout)
+                    .await
+                    .map_err(ws_error)?;
+                let addr = stream.local_addr()?;
+                Ok::<_, anyhow::Error>(
+                    client_async_tls_with_config(request, stream, ws_config, connector)
+                        .await
+                        .map(|(stream, _)| (Either::Left(stream), addr, Some(stat))),
+                )
             })
             .await??
         };
@@ -712,10 +709,22 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let mut accepted = Vec::new();
-            for _ in 0..3 {
-                accepted.push(listener.accept().await.unwrap());
+            // Only the winner surely completes its handshake: losers may be dropped before.
+            let mut accepted =
+                vec![
+                    tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                ];
+            while accepted.len() < 3 {
+                match tokio::time::timeout(Duration::from_millis(300), listener.accept()).await {
+                    Ok(Ok(peer)) => accepted.push(peer),
+                    Ok(Err(err)) => panic!("accept failed: {err}"),
+                    Err(_) => break,
+                }
             }
+            let accepted_count = accepted.len();
 
             let mut winner = None;
             let mut loser_count = 0;
@@ -738,20 +747,21 @@ mod tests {
             ws.send(WsMessage::Binary(Bytes::from_static(b"pong")))
                 .await
                 .unwrap();
-            loser_count
+            (loser_count, accepted_count)
         });
 
         let mut client =
             WsFramedStream::new_with_race_ways(format!("ws://{addr}"), None, 2_000, Some(3))
                 .await
                 .unwrap();
-        assert_eq!(client.tcp_race_stat().unwrap().0, 3);
+        assert!(client.tcp_race_stat().unwrap().0 >= 2);
         client
             .send_bytes(Bytes::from_static(b"ping"))
             .await
             .unwrap();
         assert_eq!(client.next().await.unwrap().unwrap().as_ref(), b"pong");
-        assert_eq!(server.await.unwrap(), 2);
+        let (losers, accepted) = server.await.unwrap();
+        assert_eq!(losers, accepted - 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

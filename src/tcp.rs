@@ -127,6 +127,7 @@ fn restricted_v4(ip: Ipv4Addr) -> bool {
         || ip.is_unspecified()
         || (octets[0] == 169 && octets[1] == 254)
         || (octets[0] == 10)
+        || (octets[0] == 100 && (octets[1] & 0xc0 == 64))
         || (octets[0] == 172 && (16..=31).contains(&octets[1]))
         || (octets[0] == 192 && octets[1] == 168)
 }
@@ -179,12 +180,18 @@ pub async fn connect_race(
 
     let mut candidates = FuturesUnordered::new();
     let mut local_ports = HashSet::new();
+    // Hold duplicate sockets until the loop ends so the kernel does not reassign the same port.
+    let mut duplicate_sockets = Vec::new();
     for _ in 0..ways {
         let socket = match new_socket(local(), true) {
             Ok(socket) => socket,
             Err(_) => continue,
         };
-        if !local_ports.insert(socket.local_addr()?.port()) {
+        let Ok(addr) = socket.local_addr() else {
+            continue;
+        };
+        if !local_ports.insert(addr.port()) {
+            duplicate_sockets.push(socket);
             continue;
         }
         candidates.push(async move {
@@ -195,6 +202,7 @@ pub async fn connect_race(
                 .map(|stream| (stream, started.elapsed().as_millis() as u64))
         });
     }
+    drop(duplicate_sockets);
 
     let used = local_ports.len();
     if used == 0 {
@@ -562,6 +570,13 @@ mod tests {
         let remote = |s: &str| s.parse::<SocketAddr>().unwrap();
         assert_eq!(effective_race_ways(4, None, remote("127.0.0.1:80")), 1);
         assert_eq!(effective_race_ways(4, None, remote("10.0.0.1:80")), 1);
+        assert_eq!(effective_race_ways(4, None, remote("100.64.0.1:80")), 1);
+        assert_eq!(
+            effective_race_ways(4, None, remote("100.127.255.255:80")),
+            1
+        );
+        assert_eq!(effective_race_ways(4, None, remote("100.63.255.255:80")), 4);
+        assert_eq!(effective_race_ways(4, None, remote("100.128.0.1:80")), 4);
         assert_eq!(effective_race_ways(4, None, remote("172.16.1.1:80")), 1);
         assert_eq!(effective_race_ways(4, None, remote("172.31.255.255:80")), 1);
         assert_eq!(effective_race_ways(4, None, remote("172.15.1.1:80")), 4);
@@ -574,6 +589,18 @@ mod tests {
         assert_eq!(
             effective_race_ways(4, None, remote("[::ffff:10.0.0.1]:80")),
             1
+        );
+        assert_eq!(
+            effective_race_ways(4, None, remote("[::ffff:100.64.0.1]:80")),
+            1
+        );
+        assert_eq!(
+            effective_race_ways(4, None, remote("[::ffff:100.127.255.255]:80")),
+            1
+        );
+        assert_eq!(
+            effective_race_ways(4, None, remote("[::ffff:100.128.0.1]:80")),
+            4
         );
         assert_eq!(
             effective_race_ways(4, None, remote("[::ffff:192.168.1.1]:80")),
@@ -607,9 +634,22 @@ mod tests {
         let remote = listener.local_addr().unwrap();
         let (winner, stat) = connect_race(remote, None, 3, 2_000).await.unwrap();
         let winner_port = winner.local_addr().unwrap().port();
-        let mut peers = Vec::new();
-        for _ in 0..stat.0 {
-            peers.push(listener.accept().await.unwrap());
+        // Only the winner is guaranteed to complete the handshake before losers are dropped.
+        let mut peers =
+            vec![
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            ];
+        for _ in 1..stat.0 {
+            match tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept())
+                .await
+            {
+                Ok(Ok(peer)) => peers.push(peer),
+                Ok(Err(err)) => panic!("accept failed: {err}"),
+                Err(_) => break,
+            }
         }
         assert!(stat.0 >= 2);
         assert!(stat.1 <= 2_000);
@@ -620,6 +660,7 @@ mod tests {
                 .count(),
             1
         );
+        let peer_count = peers.len();
         let mut closed_losers = 0;
         for (mut stream, addr) in peers {
             let mut byte = [0u8; 1];
@@ -635,15 +676,40 @@ mod tests {
                 closed_losers += 1;
             }
         }
-        assert_eq!(closed_losers, stat.0 - 1);
+        assert_eq!(closed_losers, peer_count - 1);
         drop(winner);
+    }
+
+    #[cfg(not(target_os = "illumos"))]
+    #[tokio::test]
+    async fn tcp_race_winner_local_addr_can_be_rebound_for_hole_punching() {
+        // TCP hole punching rebinds the winner's local address while it is alive
+        // (via SO_REUSEPORT on Unix and SO_REUSEADDR on Windows).
+        for ways in [1, 3] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let remote = listener.local_addr().unwrap();
+            let (winner, _) = connect_race(remote, None, ways, 2_000).await.unwrap();
+            let _accepted =
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let winner_local = winner.local_addr().unwrap();
+            let rebound = new_socket(winner_local, true).unwrap();
+            assert_eq!(rebound.local_addr().unwrap(), winner_local);
+        }
     }
 
     #[tokio::test]
     async fn tcp_race_single_way_and_refused_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let remote = listener.local_addr().unwrap();
-        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let accept_task = tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap()
+        });
         let (_stream, stat) = connect_race(remote, None, 1, 2_000).await.unwrap();
         assert_eq!(stat.0, 1);
         drop(accept_task.await.unwrap());

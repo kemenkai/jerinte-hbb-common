@@ -30,6 +30,7 @@ use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
+use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
@@ -100,6 +101,7 @@ pub struct WebRTCStream {
     // `state_notify` on purpose - see where it is set.
     disconnected: Arc<AtomicBool>,
     ever_connected: Arc<AtomicBool>,
+    ice_ever_connected: Arc<AtomicBool>,
     // The largest message this stream will reassemble, lowered while the peer is unauthenticated.
     // Shared by every clone, the `SESSIONS` entry included, because the receive path runs off a
     // clone and the bound is about the pc, not about one handle.
@@ -257,6 +259,7 @@ impl Clone for WebRTCStream {
             rx_probe: self.rx_probe.clone(),
             disconnected: self.disconnected.clone(),
             ever_connected: self.ever_connected.clone(),
+            ice_ever_connected: self.ice_ever_connected.clone(),
             max_recv_message: self.max_recv_message.clone(),
         }
     }
@@ -805,6 +808,17 @@ impl WebRTCStream {
         let disconnected_for_state = disconnected.clone();
         let ever_connected = Arc::new(AtomicBool::new(false));
         let ever_connected_for_state = ever_connected.clone();
+        let ice_ever_connected = Arc::new(AtomicBool::new(false));
+        let ice_ever_connected_for_state = ice_ever_connected.clone();
+        pc.on_ice_connection_state_change(Box::new(move |state: RTCIceConnectionState| {
+            if matches!(
+                state,
+                RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+            ) {
+                ice_ever_connected_for_state.store(true, Ordering::SeqCst);
+            }
+            Box::pin(async {})
+        }));
         pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
             let stream_for_close2 = stream_for_close.clone();
             let on_connection_notify = notify_tx.clone();
@@ -927,6 +941,7 @@ impl WebRTCStream {
             rx_probe: RxProbe::new(),
             disconnected,
             ever_connected,
+            ice_ever_connected,
             max_recv_message: Arc::new(AtomicUsize::new(MAX_RECV_MESSAGE)),
         };
         // Insert into the session cache, but never `await pc.close()` while holding this lock:
@@ -1160,6 +1175,15 @@ impl WebRTCStream {
     pub fn is_connected(&self) -> bool {
         self.ever_connected.load(Ordering::SeqCst)
             || self.pc.connection_state() == RTCPeerConnectionState::Connected
+    }
+
+    #[inline]
+    pub fn ice_ever_connected(&self) -> bool {
+        self.ice_ever_connected.load(Ordering::SeqCst)
+            || matches!(
+                self.pc.ice_connection_state(),
+                RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+            )
     }
 
     #[inline]
@@ -2419,7 +2443,11 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
             let (offerer, answerer) = connect_loopback().await;
             assert!(!offerer.is_disconnected());
             assert!(!answerer.is_disconnected());
+            assert!(offerer.ice_ever_connected());
+            assert!(answerer.ice_ever_connected());
+            let closed = offerer.clone();
             offerer.close().await;
+            assert!(closed.ice_ever_connected());
             answerer.close().await;
         };
         timeout(Duration::from_secs(30), body)

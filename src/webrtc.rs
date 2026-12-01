@@ -99,6 +99,7 @@ pub struct WebRTCStream {
     // ICE has stopped hearing from the peer but the connection is not terminal yet. Kept out of
     // `state_notify` on purpose - see where it is set.
     disconnected: Arc<AtomicBool>,
+    ever_connected: Arc<AtomicBool>,
     // The largest message this stream will reassemble, lowered while the peer is unauthenticated.
     // Shared by every clone, the `SESSIONS` entry included, because the receive path runs off a
     // clone and the bound is about the pc, not about one handle.
@@ -255,6 +256,7 @@ impl Clone for WebRTCStream {
             local_endpoint: self.local_endpoint.clone(),
             rx_probe: self.rx_probe.clone(),
             disconnected: self.disconnected.clone(),
+            ever_connected: self.ever_connected.clone(),
             max_recv_message: self.max_recv_message.clone(),
         }
     }
@@ -566,6 +568,10 @@ impl WebRTCStream {
     /// connected once the path cleared, however long the remote keeps trying. Bounded by
     /// `CONNECT_TIMEOUT` (18s).
     const ICE_MAX_BINDING_REQUESTS: u16 = 74;
+    const ICE_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+    const SRFLX_ACCEPTANCE_MIN_WAIT: Duration = Duration::from_millis(150);
+    const PRFLX_ACCEPTANCE_MIN_WAIT: Duration = Duration::from_millis(300);
+    const RELAY_ACCEPTANCE_MIN_WAIT: Duration = Duration::from_millis(500);
 
     /// Built and driven on `WEBRTC_RT`: every socket and background task the pc creates must
     /// belong to a runtime that outlives the session (see `WEBRTC_RT`). A caller that abandons
@@ -635,6 +641,13 @@ impl WebRTCStream {
         let mut s = SettingEngine::default();
         s.detach_data_channels();
         s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+        // Both sides: the relay is held at most 2.5s waiting for this connection, so the ICE
+        // timing is tightened from the crate defaults (check 200ms; srflx/prflx/relay
+        // acceptance waits 500/1000/2000ms) to let a pair nominate inside that window.
+        s.set_ice_check_interval(Some(Self::ICE_CHECK_INTERVAL));
+        s.set_srflx_acceptance_min_wait(Some(Self::SRFLX_ACCEPTANCE_MIN_WAIT));
+        s.set_prflx_acceptance_min_wait(Some(Self::PRFLX_ACCEPTANCE_MIN_WAIT));
+        s.set_relay_acceptance_min_wait(Some(Self::RELAY_ACCEPTANCE_MIN_WAIT));
         // Answerer only: `remote_endpoint` is empty when this side is the offerer. The
         // desktop controller keeps the crate default so it stays an unchanged comparison
         // point while the persistence experiment runs on the controlled side.
@@ -790,14 +803,20 @@ impl WebRTCStream {
         // change neither, so it is reported beside them instead of through them.
         let disconnected = Arc::new(AtomicBool::new(false));
         let disconnected_for_state = disconnected.clone();
+        let ever_connected = Arc::new(AtomicBool::new(false));
+        let ever_connected_for_state = ever_connected.clone();
         pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
             let stream_for_close2 = stream_for_close.clone();
             let on_connection_notify = notify_tx.clone();
             let pc_for_close2 = pc_for_close.clone();
             let disconnected_for_state = disconnected_for_state.clone();
+            let ever_connected_for_state = ever_connected_for_state.clone();
             Box::pin(async move {
                 log::debug!("WebRTC session peer connection state: {}", s);
                 Self::note_health(&disconnected_for_state, s);
+                if s == RTCPeerConnectionState::Connected {
+                    ever_connected_for_state.store(true, Ordering::SeqCst);
+                }
                 match s {
                     // `Disconnected` is a transient, recoverable ICE state (webrtc-ice fires it
                     // after ~5s without consent and returns to `Connected` when traffic resumes).
@@ -907,6 +926,7 @@ impl WebRTCStream {
             local_endpoint: Arc::new(local_endpoint),
             rx_probe: RxProbe::new(),
             disconnected,
+            ever_connected,
             max_recv_message: Arc::new(AtomicUsize::new(MAX_RECV_MESSAGE)),
         };
         // Insert into the session cache, but never `await pc.close()` while holding this lock:
@@ -1134,6 +1154,17 @@ impl WebRTCStream {
             self.wait_for_connect_result().await?;
         }
         Ok(())
+    }
+
+    #[inline]
+    pub fn is_connected(&self) -> bool {
+        self.ever_connected.load(Ordering::SeqCst)
+            || self.pc.connection_state() == RTCPeerConnectionState::Connected
+    }
+
+    #[inline]
+    pub fn ice_connection_state(&self) -> String {
+        self.pc.ice_connection_state().to_string()
     }
 
     /// Explicitly tear down the peer connection. Dropping the handle is not enough: `SESSIONS`

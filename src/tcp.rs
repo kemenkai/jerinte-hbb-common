@@ -249,6 +249,7 @@ impl FramedStream {
         ms_timeout: u64,
         ways_override: Option<usize>,
     ) -> ResultType<Self> {
+        let mut last_error = None;
         for remote_addr in lookup_host(&remote_addr).await? {
             let ways = ways_override.unwrap_or_else(|| {
                 effective_race_ways(
@@ -257,18 +258,22 @@ impl FramedStream {
                     remote_addr,
                 )
             });
-            if let Ok((stream, stat)) =
-                connect_race(remote_addr, local_addr, ways, ms_timeout).await
-            {
-                let addr = stream.local_addr()?;
-                return Ok(Self(
-                    Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-                    addr,
-                    None,
-                    0,
-                    Some(stat),
-                ));
+            match connect_race(remote_addr, local_addr, ways, ms_timeout).await {
+                Ok((stream, stat)) => {
+                    let addr = stream.local_addr()?;
+                    return Ok(Self(
+                        Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+                        addr,
+                        None,
+                        0,
+                        Some(stat),
+                    ));
+                }
+                Err(error) => last_error = Some(error),
             }
+        }
+        if let Some(error) = last_error {
+            bail!(format!("Failed to connect to {remote_addr}: {error}"));
         }
         bail!(format!("Failed to connect to {remote_addr}"));
     }

@@ -33,7 +33,21 @@ const FAILED_FOR: Duration = Duration::from_secs(60);
 lazy_static::lazy_static! {
     /// What the system last made of each covered name, in this process: whether it resolved
     /// it, and when.
-    static ref VERDICTS: Mutex<HashMap<String, (bool, Instant)>> = Default::default();
+    static ref VERDICTS: Mutex<Verdicts> = Default::default();
+}
+
+#[derive(Default)]
+struct Verdicts {
+    generation: u64,
+    names: HashMap<String, (bool, Instant)>,
+}
+
+/// Forgets what the system made of every name, for a new network: lookups ask it again, and
+/// those begun before do not write back what they find.
+pub fn invalidate() {
+    let mut verdicts = VERDICTS.lock().unwrap();
+    verdicts.generation = verdicts.generation.wrapping_add(1);
+    verdicts.names.clear();
 }
 
 /// The `dns-fallback` option: names, lowercased, and their addresses.
@@ -77,7 +91,7 @@ impl Fallback {
     /// machine, a browser say, cannot resolve it either then.
     pub fn unresolved(&self, host: &str) -> bool {
         let name = normalize(host);
-        let verdict = VERDICTS.lock().unwrap().get(&name).copied();
+        let verdict = VERDICTS.lock().unwrap().names.get(&name).copied();
         self.0.contains_key(&name)
             && matches!(verdict, Some((false, at)) if at.elapsed() < FAILED_FOR)
     }
@@ -129,14 +143,21 @@ where
             .collect()
     };
     let started = Instant::now();
-    let verdict = VERDICTS.lock().unwrap().get(name).copied();
+    let (generation, verdict) = {
+        let verdicts = VERDICTS.lock().unwrap();
+        (verdicts.generation, verdicts.names.get(name).copied())
+    };
     if matches!(verdict, Some((false, at)) if at.elapsed() < FAILED_FOR) {
         return fallback();
     }
     let why = match timeout(LOOKUP_TIMEOUT, system()).await {
         Ok(Ok(addrs)) if !addrs.is_empty() => {
             let resolved = (true, Instant::now());
-            let before = VERDICTS.lock().unwrap().insert(name.to_owned(), resolved);
+            let mut verdicts = VERDICTS.lock().unwrap();
+            if verdicts.generation != generation {
+                return addrs;
+            }
+            let before = verdicts.names.insert(name.to_owned(), resolved);
             if matches!(before, Some((false, _))) {
                 log::info!("{name} resolves again: dns-fallback no longer used for it");
             }
@@ -147,7 +168,10 @@ where
         Err(_) => format!("no answer in {LOOKUP_TIMEOUT:?}"),
     };
     let mut verdicts = VERDICTS.lock().unwrap();
-    match verdicts.get(name) {
+    if verdicts.generation != generation {
+        return fallback();
+    }
+    match verdicts.names.get(name) {
         // Another lookup resolved it while this one was failing: its word is the later one.
         Some((true, at)) if *at >= started => {}
         before => {
@@ -157,7 +181,9 @@ where
                     "The system cannot resolve {name} ({why}): using its dns-fallback address"
                 );
             }
-            verdicts.insert(name.to_owned(), (false, Instant::now()));
+            verdicts
+                .names
+                .insert(name.to_owned(), (false, Instant::now()));
         }
     }
     fallback()
@@ -167,6 +193,10 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    lazy_static::lazy_static! {
+        static ref TEST_LOCK: tokio::sync::Mutex<()> = Default::default();
+    }
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
@@ -195,6 +225,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_fallback_stands_in_while_the_system_fails() {
+        let _guard = TEST_LOCK.lock().await;
         let (name, ips) = ("fails.test", [ip("10.0.0.5")]);
         let asked = AtomicUsize::new(0);
         let failing = || {
@@ -224,7 +255,7 @@ mod tests {
         let answering = || async move { Ok(vec![public]) };
         assert_eq!(lookup_with(name, &ips, 4443, answering).await, [public]);
         assert!(matches!(
-            VERDICTS.lock().unwrap().get(name),
+            VERDICTS.lock().unwrap().names.get(name),
             Some((true, _))
         ));
         assert!(!fallback.unresolved(name));
@@ -232,6 +263,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_failure_overtaken_by_an_answer_does_not_mark_the_name() {
+        let _guard = TEST_LOCK.lock().await;
         let (name, ips) = ("overtaken.test", [ip("10.0.0.5")]);
         let public = addr("203.0.113.9:443");
         // Fails after a second, by when another lookup has resolved the name.
@@ -259,6 +291,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_or_empty_answer_counts_as_failing() {
+        let _guard = TEST_LOCK.lock().await;
         let ips = [ip("10.0.0.5")];
         let slow = || async {
             tokio::time::sleep(LOOKUP_TIMEOUT * 4).await;
@@ -277,6 +310,57 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn invalidating_a_failure_immediately_retries_the_system() {
+        let _guard = TEST_LOCK.lock().await;
+        let (name, ips) = ("invalidate.test", [ip("10.0.0.5")]);
+        let started = Instant::now();
+        let failing = || async { Err(io::Error::other("no DNS")) };
+        assert_eq!(
+            lookup_with(name, &ips, 443, failing).await,
+            [addr("10.0.0.5:443")]
+        );
+        let asked = AtomicUsize::new(0);
+        let public = addr("203.0.113.9:443");
+        let answering = || {
+            asked.fetch_add(1, SeqCst);
+            async move { Ok(vec![public]) }
+        };
+        assert_eq!(
+            lookup_with(name, &ips, 443, answering).await,
+            [addr("10.0.0.5:443")]
+        );
+        assert_eq!(asked.load(SeqCst), 0);
+        invalidate();
+        assert_eq!(lookup_with(name, &ips, 443, answering).await, [public]);
+        assert_eq!(asked.load(SeqCst), 1);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_from_before_invalidation_does_not_mark_the_name() {
+        let _guard = TEST_LOCK.lock().await;
+        let (name, ips) = ("invalidate-late.test", [ip("10.0.0.5")]);
+        let failing_late = || async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Err(io::Error::other("no DNS"))
+        };
+        let invalidating = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            invalidate();
+        };
+        let (failed, ()) = tokio::join!(lookup_with(name, &ips, 443, failing_late), invalidating);
+        assert_eq!(failed, [addr("10.0.0.5:443")]);
+        let asked = AtomicUsize::new(0);
+        let public = addr("203.0.113.9:443");
+        let answering = || {
+            asked.fetch_add(1, SeqCst);
+            async move { Ok(vec![public]) }
+        };
+        assert_eq!(lookup_with(name, &ips, 443, answering).await, [public]);
+        assert_eq!(asked.load(SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn names_not_covered_are_the_system_s() {
         let fallback = Fallback::parse("app.example.com=10.0.0.5");
@@ -286,6 +370,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_reaches_the_fallback_address() {
+        let _guard = TEST_LOCK.lock().await;
         // `.invalid` never resolves (RFC 6761), unless a TUN proxy answers every name.
         let name = "dns-fallback-connect.invalid";
         if tokio::net::lookup_host((name, 0)).await.is_ok() {

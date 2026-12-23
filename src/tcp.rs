@@ -269,11 +269,12 @@ impl FramedStream {
                         Some(stat),
                     ));
                 }
-                Err(error) => last_error = Some(error),
+                Err(err) => last_error = Some(err),
             }
         }
-        if let Some(error) = last_error {
-            bail!(format!("Failed to connect to {remote_addr}: {error}"));
+        if let Some(err) = last_error {
+            let message = format!("Failed to connect to {remote_addr}: {err}");
+            return Err(err.context(message));
         }
         bail!(format!("Failed to connect to {remote_addr}"));
     }
